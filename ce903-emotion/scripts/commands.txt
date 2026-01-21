@@ -1,0 +1,6 @@
+download Video_Speech_Actor data from https://zenodo.org/records/1188976 and upload them to ravdess_data folder
+
+pip install -r requirements.txt
+python scripts/prepare_ravdess.py --video_only
+python scripts/extract_faces.py
+python scripts/make_split.py
