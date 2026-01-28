@@ -4,3 +4,8 @@ pip install -r requirements.txt
 python scripts/prepare_ravdess.py --video_only
 python scripts/extract_faces.py
 python scripts/make_split.py
+python scripts/train_cnn_tf.py
+
+
+python scripts/predict_video_tf.py --video "data/manuel_test/happy/xxx.mp4" --stride 5
+python scripts/predict_video_tf.py --batch true --folder "data/manuel_test/happy" --stride 5
