@@ -1,6 +1,6 @@
 # CE903 - RAVDESS Audio+Video Emotion Recognition (Transformer-only)
 
-# I crated multimodal transformer architecture:
+# I created multimodal transformer architecture:
 # - Video: ViT + temporal Transformer encoder
 # - Audio: Log-Mel + Transformer encoder
 # - Fusion: concat + linear head
@@ -794,3 +794,4 @@ if __name__ == "__main__":
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     train()
+
