@@ -1,10 +1,9 @@
-# ============================================================
 # CE903 - RAVDESS Audio+Video Emotion Recognition (Transformer-only)
-# - I decided to DROP "neutral" because it is too close to calm and also very low count.
-# - I added a simple focal loss so the model focuses more on hard classes (sad / fearful).
-# - I used different learning rates (small LR for ViT, bigger LR for my heads).
-# - I froze ViT a bit longer because unfreezing too early was killing my validation.
-# ============================================================
+
+# I crated multimodal transformer architecture:
+# - Video: ViT + temporal Transformer encoder
+# - Audio: Log-Mel + Transformer encoder
+# - Fusion: concat + linear head
 
 import os
 import re
@@ -22,7 +21,7 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 
 import torchaudio
 import torchvision
@@ -47,9 +46,8 @@ EMOTION_ID_TO_NAME = {
     8: "surprised",
 }
 
-# I am using song-only (channel=2) so I only care about these emotions for my experiment.
-# I also decided to drop neutral to make the task cleaner (neutral ~ calm).
-ACTIVE_EMOTIONS = ["calm", "happy", "sad", "angry", "fearful"]   # 5-class setup
+# song-only => I only keep these 5 emotions
+ACTIVE_EMOTIONS = ["calm", "happy", "sad", "angry", "fearful"]
 EMO_TO_IDX = {e: i for i, e in enumerate(ACTIVE_EMOTIONS)}
 
 
@@ -89,7 +87,6 @@ def set_seed(seed: int):
 def actor_disjoint_split(files: List[str], seed: int = 42, train_ratio=0.70, val_ratio=0.15):
     random.seed(seed)
     actor_to_files: Dict[int, List[str]] = {}
-
     for f in files:
         a = parse_ravdess_filename(f)["actor"]
         actor_to_files.setdefault(a, []).append(f)
@@ -155,15 +152,7 @@ def ensure_wav_from_mp4(mp4_path: str, cache_dir: str, target_sr: int = 16000) -
     if not have_ffmpeg():
         raise RuntimeError("ffmpeg not found. Install ffmpeg and ensure it's on PATH.")
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", mp4_path,
-        "-vn",
-        "-ac", "1",
-        "-ar", str(target_sr),
-        "-loglevel", "error",
-        wav_path
-    ]
+    cmd = ["ffmpeg", "-y", "-i", mp4_path, "-vn", "-ac", "1", "-ar", str(target_sr), "-loglevel", "error", wav_path]
     subprocess.check_call(cmd)
     return wav_path
 
@@ -175,7 +164,6 @@ class AudioPreproc(nn.Module):
     def __init__(self, target_sr=16000, n_mels=64, win_ms=25, hop_ms=10):
         super().__init__()
         self.target_sr = target_sr
-
         win_len = int(target_sr * win_ms / 1000)
         hop_len = int(target_sr * hop_ms / 1000)
 
@@ -185,7 +173,7 @@ class AudioPreproc(nn.Module):
             win_length=win_len,
             hop_length=hop_len,
             n_mels=n_mels,
-            power=2.0
+            power=2.0,
         )
         self.db = torchaudio.transforms.AmplitudeToDB(stype="power", top_db=80)
 
@@ -197,10 +185,8 @@ class AudioPreproc(nn.Module):
             wav = torchaudio.functional.resample(wav, sr, self.target_sr)
 
         wav = wav / (wav.abs().max() + 1e-8)
-
         mel = self.melspec(wav)
         mel = self.db(mel)
-
         mel = (mel - mel.mean()) / (mel.std() + 1e-8)
         return mel.squeeze(0)
 
@@ -229,10 +215,11 @@ class RAVDESS_AV_Dataset(Dataset):
         mel_t_fixed: int = 600,
         augment: bool = False,
         only_modality: int = 1,
-        only_channel: int = None,
+        only_channel: int = 2,
         drop_neutral: bool = True,
     ):
         self.files = []
+        self.augment = augment
         self.drop_neutral = drop_neutral
 
         for f in files:
@@ -245,11 +232,8 @@ class RAVDESS_AV_Dataset(Dataset):
 
             emo_name = EMOTION_ID_TO_NAME[meta["emotion"]]
 
-            # I drop neutral on purpose (neutral~calm and it is low count).
             if self.drop_neutral and emo_name == "neutral":
                 continue
-
-            # I also keep only the active emotions for this run.
             if emo_name not in ACTIVE_EMOTIONS:
                 continue
 
@@ -264,19 +248,20 @@ class RAVDESS_AV_Dataset(Dataset):
         base = [
             transforms.Resize((img_size, img_size), antialias=True),
             transforms.ConvertImageDtype(torch.float32),
-            transforms.Normalize(mean=(0.485, 0.456, 0.406),
-                                 std=(0.229, 0.224, 0.225)),
+            transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
         ]
-
         if augment:
             aug = [
                 transforms.RandomHorizontalFlip(p=0.5),
-                transforms.ColorJitter(brightness=0.1, contrast=0.1,
-                                       saturation=0.05, hue=0.02),
+                transforms.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.08, hue=0.03),
             ]
             self.tf = transforms.Compose(aug + base)
         else:
             self.tf = transforms.Compose(base)
+
+        # I used SpecAugment only for training
+        self.time_mask = torchaudio.transforms.TimeMasking(time_mask_param=40)
+        self.freq_mask = torchaudio.transforms.FrequencyMasking(freq_mask_param=10)
 
     def __len__(self):
         return len(self.files)
@@ -289,19 +274,26 @@ class RAVDESS_AV_Dataset(Dataset):
         y = EMO_TO_IDX[emo_name]
         actor = meta["actor"]
 
+        # ---- video ----
         frames = load_video_frames_torchvision(mp4_path)
         T = frames.shape[0]
         idxs = uniform_sample_indices(T, self.n_frames)
-
         frames = frames[idxs].permute(0, 3, 1, 2).contiguous()
         frames = torch.stack([self.tf(f) for f in frames], dim=0)
 
+        # ---- audio ----
         wav_path = ensure_wav_from_mp4(mp4_path, self.wav_cache_dir, target_sr=16000)
         wav, sr = torchaudio.load(wav_path)
         wav = wav.squeeze(0)
 
         mel = self.audio_pre(wav, sr)
         mel = pad_or_crop_mel(mel, self.mel_t_fixed)
+
+        if self.augment:
+            # I add small noise + SpecAugment to help sad/fearful generalization
+            mel = mel + 0.01 * torch.randn_like(mel)
+            mel = self.freq_mask(mel)
+            mel = self.time_mask(mel)
 
         return frames, mel, torch.tensor(y, dtype=torch.long), torch.tensor(actor, dtype=torch.long)
 
@@ -313,7 +305,6 @@ class AudioTransformer(nn.Module):
     def __init__(self, n_mels=64, d_model=256, n_heads=8, n_layers=4, dropout=0.1, max_len=600):
         super().__init__()
         self.proj = nn.Linear(n_mels, d_model)
-
         self.pos = nn.Parameter(torch.zeros(1, max_len, d_model))
         nn.init.trunc_normal_(self.pos, std=0.02)
 
@@ -324,7 +315,7 @@ class AudioTransformer(nn.Module):
             dropout=dropout,
             activation="gelu",
             batch_first=True,
-            norm_first=True
+            norm_first=True,
         )
         self.enc = nn.TransformerEncoder(enc_layer, num_layers=n_layers)
         self.norm = nn.LayerNorm(d_model)
@@ -338,7 +329,6 @@ class AudioTransformer(nn.Module):
         x = x[:, :Tcap, :] + self.pos[:, :Tcap, :]
         x = self.enc(x)
         x = self.norm(x)
-
         return x.mean(dim=1)
 
 
@@ -359,13 +349,12 @@ class ViTTemporalTransformer(nn.Module):
             dropout=dropout,
             activation="gelu",
             batch_first=True,
-            norm_first=True
+            norm_first=True,
         )
         self.temporal = nn.TransformerEncoder(enc_layer, num_layers=temporal_layers)
 
         self.pos = nn.Parameter(torch.zeros(1, n_frames, d))
         nn.init.trunc_normal_(self.pos, std=0.02)
-
         self.out_dim = d
 
     def forward_features(self, frames: torch.Tensor) -> torch.Tensor:
@@ -376,7 +365,6 @@ class ViTTemporalTransformer(nn.Module):
 
         feat = feat + self.pos[:, :T, :]
         feat = self.temporal(feat)
-
         return feat.mean(dim=1)
 
 
@@ -391,7 +379,7 @@ class AVFusionModel(nn.Module):
         self.head = nn.Sequential(
             nn.LayerNorm(vdim + audio_dim),
             nn.Dropout(dropout),
-            nn.Linear(vdim + audio_dim, num_classes)
+            nn.Linear(vdim + audio_dim, num_classes),
         )
 
     def forward(self, frames: torch.Tensor, mel: torch.Tensor) -> torch.Tensor:
@@ -402,15 +390,35 @@ class AVFusionModel(nn.Module):
 
 
 # -----------------------------
-# Focal Loss (simple)
+# Alpha-weighted Focal Loss
 # -----------------------------
-def focal_loss(logits: torch.Tensor, targets: torch.Tensor, weight=None, gamma: float = 1.5):
-    # I used focal loss because my model was too confident on easy classes (happy/angry).
-    # This forces it to care more about the difficult mistakes (sad/fearful).
-    ce = F.cross_entropy(logits, targets, weight=weight, reduction="none")
+def focal_loss_alpha(logits: torch.Tensor, targets: torch.Tensor, alpha: torch.Tensor, gamma: float = 1.5):
+    # I used alpha-weighted focal loss to push sad/fearful recall up.
+    # alpha is a per-class weight vector.
+    ce = F.cross_entropy(logits, targets, reduction="none")
     pt = torch.exp(-ce)
-    loss = ((1.0 - pt) ** gamma) * ce
+    at = alpha[targets]  # pick alpha for each sample
+    loss = at * ((1.0 - pt) ** gamma) * ce
     return loss.mean()
+
+
+# -----------------------------
+# Helper: sampler with manual boost
+# -----------------------------
+def make_boosted_sampler(dataset: Dataset, boost_map: Dict[int, float]) -> WeightedRandomSampler:
+    labels = []
+    for i in range(len(dataset)):
+        _, _, y, _ = dataset[i]
+        labels.append(int(y))
+
+    cnt = Counter(labels)
+    weights = []
+    for y in labels:
+        w = 1.0 / max(cnt[y], 1)
+        w = w * float(boost_map.get(y, 1.0))
+        weights.append(w)
+
+    return WeightedRandomSampler(weights=weights, num_samples=len(weights), replacement=True)
 
 
 # -----------------------------
@@ -494,7 +502,6 @@ class CFG:
 
     only_channel: int = 2
     only_modality: int = 1
-
     drop_neutral: bool = True
 
     n_frames: int = 8
@@ -507,7 +514,6 @@ class CFG:
 
     epochs: int = 12
 
-    # I keep head/audio LR higher, and ViT LR smaller.
     lr_head: float = 5e-5
     lr_vit: float = 1e-5
     wd: float = 0.05
@@ -520,24 +526,27 @@ class CFG:
     audio_layers: int = 4
     audio_heads: int = 8
 
-    # I unfreeze later because early unfreeze was destroying validation.
     freeze_vit_epochs: int = 4
 
+    # I boost sad/fearful more in sampler + alpha
+    sampler_boost_sad: float = 2.0
+    sampler_boost_fearful: float = 2.0
+
     focal_gamma: float = 1.5
+    alpha_sad: float = 2.2
+    alpha_fearful: float = 2.2
+
+    grad_clip: float = 1.0
 
     seed: int = 42
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
-
     preextract_wav_cache: bool = True
-    grad_clip: float = 1.0
 
 
 @torch.no_grad()
-def eval_loop(model, loader, device, class_weights=None):
+def eval_loop(model, loader, device):
     model.eval()
-    total = 0
-    correct = 0
-    loss_sum = 0.0
+    total, correct, loss_sum = 0, 0, 0.0
     y_true, y_pred = [], []
 
     for frames, mel, y, _actor in loader:
@@ -546,7 +555,7 @@ def eval_loop(model, loader, device, class_weights=None):
         y = y.to(device, non_blocking=True)
 
         logits = model(frames, mel)
-        loss = F.cross_entropy(logits, y, weight=class_weights)
+        loss = F.cross_entropy(logits, y)
 
         loss_sum += loss.item() * y.size(0)
         pred = logits.argmax(dim=1)
@@ -566,20 +575,6 @@ def preextract_all_wavs(files: List[str], cfg: CFG):
     for f in tqdm(files, desc="WAV cache"):
         _ = ensure_wav_from_mp4(f, cfg.wav_cache, target_sr=16000)
     print(">>> WAV cache ready:", cfg.wav_cache)
-
-
-def compute_class_weights(ds: Dataset, num_classes: int, device: str) -> torch.Tensor:
-    cnt = Counter()
-    for i in range(len(ds)):
-        _, _, y, _ = ds[i]
-        cnt[int(y)] += 1
-
-    weights = torch.ones(num_classes, dtype=torch.float32)
-    for k in range(num_classes):
-        weights[k] = 1.0 / max(cnt.get(k, 0), 1)
-
-    weights = weights / weights.mean()
-    return weights.to(device)
 
 
 def print_label_distribution(ds: Dataset, name: str):
@@ -637,15 +632,19 @@ def train():
     )
 
     print(">>> Split sizes:", len(ds_tr), len(ds_va), len(ds_te))
-    if len(ds_tr) == 0:
-        raise RuntimeError("Train set is empty after filters. Check channel/modality.")
-
     print_label_distribution(ds_tr, "TRAIN")
     print_label_distribution(ds_va, "VAL")
     print_label_distribution(ds_te, "TEST")
 
+    # I oversample sad/fearful on purpose
+    boost_map = {
+        EMO_TO_IDX["sad"]: cfg.sampler_boost_sad,
+        EMO_TO_IDX["fearful"]: cfg.sampler_boost_fearful,
+    }
+    sampler = make_boosted_sampler(ds_tr, boost_map)
+
     dl_tr = DataLoader(
-        ds_tr, batch_size=cfg.batch_size, shuffle=True,
+        ds_tr, batch_size=cfg.batch_size, sampler=sampler,
         num_workers=cfg.num_workers, pin_memory=(cfg.device == "cuda")
     )
     dl_va = DataLoader(
@@ -668,18 +667,19 @@ def train():
     )
     model = AVFusionModel(video, audio, audio_dim=cfg.audio_dim, num_classes=len(ACTIVE_EMOTIONS)).to(cfg.device)
 
-    class_weights = compute_class_weights(ds_tr, num_classes=len(ACTIVE_EMOTIONS), device=cfg.device)
-    print(">>> class_weights:", class_weights.detach().cpu().numpy().round(3).tolist())
+    # I set alpha for focal loss: sad/fearful higher
+    alpha = torch.ones(len(ACTIVE_EMOTIONS), dtype=torch.float32)
+    alpha[EMO_TO_IDX["sad"]] = cfg.alpha_sad
+    alpha[EMO_TO_IDX["fearful"]] = cfg.alpha_fearful
+    alpha = alpha.to(cfg.device)
+    print(">>> focal alpha:", alpha.detach().cpu().numpy().round(3).tolist())
 
-    # I set different LR: small for ViT, bigger for my fusion/head and audio transformer.
     vit_params = list(model.video.vit.parameters())
     other_params = [p for n, p in model.named_parameters() if not n.startswith("video.vit.")]
 
     opt = torch.optim.AdamW(
-        [
-            {"params": vit_params, "lr": cfg.lr_vit},
-            {"params": other_params, "lr": cfg.lr_head},
-        ],
+        [{"params": vit_params, "lr": cfg.lr_vit},
+         {"params": other_params, "lr": cfg.lr_head}],
         weight_decay=cfg.wd
     )
 
@@ -692,7 +692,6 @@ def train():
     best_path = "best_av_transformer.pt"
     history = {"train_loss": [], "val_loss": [], "val_acc": []}
 
-    # I freeze ViT first to stabilize training.
     if cfg.freeze_vit_epochs > 0:
         for p in model.video.vit.parameters():
             p.requires_grad = False
@@ -719,25 +718,23 @@ def train():
 
             with torch.amp.autocast(device_type="cuda", enabled=(cfg.device == "cuda")):
                 logits = model(frames, mel)
-                loss = focal_loss(logits, y, weight=class_weights, gamma=cfg.focal_gamma)
+                loss = focal_loss_alpha(logits, y, alpha=alpha, gamma=cfg.focal_gamma)
 
             scaler.scale(loss).backward()
 
-            # I added gradient clipping because batch=1 can be unstable sometimes.
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
 
-            scaler.step(opt)
+            scaler.step(opt)          # optimizer.step happens here
             scaler.update()
-            sch.step()
+            sch.step()                # scheduler is AFTER optimizer.step (no warning)
 
             train_loss_sum += loss.item() * y.size(0)
             train_n += y.size(0)
-
             pbar.set_postfix(loss=float(loss.item()), lr=float(opt.param_groups[0]["lr"]))
 
         tr_loss = train_loss_sum / max(train_n, 1)
-        va_loss, va_acc, _, _ = eval_loop(model, dl_va, cfg.device, class_weights=class_weights)
+        va_loss, va_acc, _, _ = eval_loop(model, dl_va, cfg.device)
 
         history["train_loss"].append(tr_loss)
         history["val_loss"].append(va_loss)
@@ -753,7 +750,7 @@ def train():
     ckpt = torch.load(best_path, map_location=cfg.device)
     model.load_state_dict(ckpt["model"])
 
-    te_loss, te_acc, y_true, y_pred = eval_loop(model, dl_te, cfg.device, class_weights=class_weights)
+    te_loss, te_acc, y_true, y_pred = eval_loop(model, dl_te, cfg.device)
     print(f"\n[TEST] loss={te_loss:.4f} acc={te_acc:.4f}\n")
 
     labels = list(range(len(ACTIVE_EMOTIONS)))
