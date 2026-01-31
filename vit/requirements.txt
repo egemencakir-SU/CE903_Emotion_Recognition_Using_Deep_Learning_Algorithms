@@ -1,0 +1,24 @@
+# Core
+numpy>=1.23
+scipy>=1.9
+
+# Deep Learning
+torch
+torchvision
+torchaudio
+timm>=0.9.12
+
+# Computer Vision
+opencv-python>=4.8
+Pillow>=9.0
+
+# Data handling
+scikit-learn>=1.2
+pandas>=1.5
+
+# Visualization
+matplotlib>=3.7
+seaborn>=0.12
+
+# Utilities
+tqdm>=4.65

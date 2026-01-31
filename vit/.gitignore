@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual env
+.venv/
+venv/
+ENV/
+
+# Data (never commit dataset)
+data/
+*.mp4
+*.avi
+
+# Large generated images/frames
+**/processed_faces/
+**/raw_videos/
+**/*.jpg
+**/*.png
+
+# Outputs (choose what to keep)
+outputs/*.pth
+outputs/*.pt
+outputs/*.ckpt
+
+# If you DO want to keep plots + json logs, allow them:
+!outputs/*.png
+!outputs/*report.json
+!outputs/training_log.json
+!outputs/class_to_idx.json
+
+# OS
+.DS_Store
+Thumbs.db

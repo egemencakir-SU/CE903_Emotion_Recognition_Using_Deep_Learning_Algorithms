@@ -1,0 +1,30 @@
+# venv
+.venv/
+vit/.venv/
+
+# dataset & generated media (never commit)
+vit/data/
+*.mp4
+*.avi
+**/processed_faces/
+**/raw_videos/
+**/*.jpg
+
+# model weights
+vit/outputs/*.pth
+vit/outputs/*.pt
+vit/outputs/*.ckpt
+
+# keep plots & reports if you want
+!vit/outputs/*.png
+!vit/outputs/*report.json
+!vit/outputs/training_log.json
+!vit/outputs/class_to_idx.json
+
+# python cache
+__pycache__/
+*.pyc
+
+# OS
+Thumbs.db
+.DS_Store
