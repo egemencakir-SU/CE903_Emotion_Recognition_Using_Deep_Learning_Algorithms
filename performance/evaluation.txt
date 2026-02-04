@@ -1,0 +1,13 @@
+In order to overcome the limitations identified in the CNN-based and CNN-LSTM models, in terms of the difficulty in recognizing subtle emotions and dealing with cross-modal ambiguity, a multimodal model based on the Transformer architecture has been developed.
+The proposed model processes visual facial dynamics and acoustic emotional cues in a unified manner. For the visual modality, the Vision Transformer (ViT) backbone is adopted for video analysis, while for the acoustic modality, the log Mel spectrogram representation is adopted.
+
+Architecture Overview
+Video Backbone: Vision Transformer 
+Temporal Modelling: Transformer encoder applied over sampled video frames
+Audio Backbone: Log-Mel Spectrogram + Transformer Encoder
+Fusion Strategy: Feature-level concatenation followed by a linear classification head
+Loss Function: Class-weighted focal loss to mitigate class imbalance and improve recall for subtle emotions
+
+Performance
+Assess the ability of the proposed model to generalise. The evaluation phase of the proposed model was conducted with 70 participants, acting as actors, resulting in 88 audio-video samples covering the chosen emotion classes, such as calm, happy, sad, angry, and fearful. The audio-video samples were preprocessed using a similar approach, using uniform frame sampling for the video modality and log Mel spectrogram representation for the audio modality, to ensure comparable outcomes from various model configurations and architectures.
+Although the hyperparameter optimization is still in progress, preliminary outcomes suggest that the proposed multimodal Transformer-based model has a significant performance advantage over monomodal models. The proposed model, which fuses temporal facial and audio features, has better robustness and balanced class-wise performance, especially for subtle emotions. The proposed model has a validation accuracy between 82 and 85, test accuracy between 80 and 83, and a macro F1-score between 0.80 and 0.83.
