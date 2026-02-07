@@ -710,7 +710,7 @@ class CFG:
     grad_accum_steps: int = 8   # effective batch ~ 8 (important!)
 
     num_workers: int = 0
-    epochs: int = 18            # I train longer since I freeze/unfreeze and also use cosine schedule
+    epochs: int = 15            # I train longer since I freeze/unfreeze and also use cosine schedule
 
     # Learning rates:
     # I used smaller LR for pretrained ViT backbone, larger LR for head and other layers.
