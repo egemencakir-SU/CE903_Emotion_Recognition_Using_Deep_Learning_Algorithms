@@ -1,0 +1,39 @@
+{
+  "video_path": "RAVDESS\\Actor_08\\02-02-03-01-02-02-08.mp4",
+  "actor": 8,
+  "true_label_if_known": "happy",
+  "pred_label": "happy",
+  "pred_conf": 0.9834064245223999,
+  "probs": {
+    "calm": 0.012765424326062202,
+    "happy": 0.9834064245223999,
+    "sad": 8.824525139061734e-05,
+    "angry": 0.002077751560136676,
+    "fearful": 0.001662172726355493
+  },
+  "top3": [
+    {
+      "label": "happy",
+      "prob": 0.9834064245223999
+    },
+    {
+      "label": "calm",
+      "prob": 0.012765424326062202
+    },
+    {
+      "label": "angry",
+      "prob": 0.002077751560136676
+    }
+  ],
+  "sampled_frame_indices": [
+    0,
+    17,
+    34,
+    51,
+    69,
+    86,
+    103,
+    120
+  ],
+  "wav_path_used": "_wav_cache\\02-02-03-01-02-02-08_16000hz_mono.wav"
+}
