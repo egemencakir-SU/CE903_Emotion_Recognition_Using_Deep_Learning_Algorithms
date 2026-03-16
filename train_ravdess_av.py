@@ -1,31 +1,17 @@
 # train_ravdess_av_song.py
 #
-# Audio-visual emotion recognition using the RAVDESS Video_Song subset.
+# Emotion recognition from sung speech using the RAVDESS Video_Song subset.
+# Each clip is an actor singing one of six emotions — the model sees both
+# the face and hears the voice, then tries to guess which emotion it is.
 #
-# This script trains an end-to-end model that processes both audio and video
-# streams extracted directly from MP4 files. The intent is to keep the pipeline
-# simple, transparent, and easy to reason about, rather than overly optimized.
-#
-# Expected dataset layout:
+# Dataset layout expected on disk:
 #   RAVDESS/
 #     Video_Song_Actor_XX/
 #       Actor_XX/
 #         *.mp4
 #
-# Each MP4 contains both the facial video and the sung audio.
-#
-# Evaluation protocol:
-#   Actor-independent split
-#   Training actors: 1–20
-#   Testing actors: 21–24
-#
-# Emotion classes used (Video_Song subset):
-#   01 neutral
-#   02 calm
-#   03 happy
-#   04 sad
-#   05 angry
-#   06 fearful
+# Train/test split is by actor, not by clip — actors 1-20 train,
+# actors 21-24 test. This way the model never hears a voice it trained on.
 
 import os
 import glob
@@ -43,37 +29,30 @@ from torchvision import transforms
 
 
 # ------------------------------------------------------------
-# Label parsing
+# Filename parsing
 # ------------------------------------------------------------
-# RAVDESS encodes all labels directly in the filename.
-#
-# Example:
-#   01-02-05-02-01-01-24.mp4
-#
-# Fields:
+# RAVDESS bakes all the metadata into the filename, which is handy.
+# A name like 01-02-05-02-01-01-24.mp4 breaks down as:
 #   modality - vocal - emotion - intensity - statement - repetition - actor
 #
-# This function extracts those values and converts emotion IDs into
-# zero-based class indices.
+# We only really care about emotion and actor for this project,
+# but we parse the rest anyway in case it's useful later.
 
 EMO_ID_TO_CLASS = {i: i - 1 for i in range(1, 7)}
 NUM_CLASSES = 6
 
 
 def parse_ravdess(path: str) -> Dict[str, int]:
-    """
-    Parse metadata and emotion label from a RAVDESS filename.
-    """
     base = os.path.splitext(os.path.basename(path))[0]
     parts = base.split("-")
 
     if len(parts) < 7:
-        raise ValueError(f"Invalid RAVDESS filename: {base}")
+        raise ValueError(f"Expected 7 fields in filename, got: {base}")
 
     modality, vocal, emotion, intensity, statement, repetition, actor = map(int, parts[:7])
 
     if emotion not in EMO_ID_TO_CLASS:
-        raise ValueError(f"Unexpected emotion ID {emotion} in {base}")
+        raise ValueError(f"Emotion ID {emotion} not in expected range — check file: {base}")
 
     return {
         "modality": modality,
@@ -88,8 +67,12 @@ def parse_ravdess(path: str) -> Dict[str, int]:
 
 
 # ------------------------------------------------------------
-# Configuration container
+# Config
 # ------------------------------------------------------------
+# Keeping everything in one place so it's easy to tweak.
+# audio_sec is set to 3.5s — long enough to capture a full phrase,
+# short enough that padding isn't doing most of the work.
+
 @dataclass
 class Cfg:
     root: str
@@ -106,14 +89,15 @@ class Cfg:
 # ------------------------------------------------------------
 class RAVDESS_MP4_AV(Dataset):
     """
-    Dataset that loads MP4 files and returns synchronized audio
-    and video features suitable for batching.
+    Loads MP4s and returns a log-mel spectrogram + sampled video frames.
+    Audio and video are decoded in one pass to avoid reading the file twice.
     """
 
     def __init__(self, cfg: Cfg, paths: List[str]):
         self.cfg = cfg
         self.paths = paths
 
+        # Standard ImageNet normalisation — the video encoder expects this
         self.vtfm = transforms.Compose([
             transforms.Resize((cfg.img_size, cfg.img_size)),
             transforms.ConvertImageDtype(torch.float32),
@@ -135,23 +119,19 @@ class RAVDESS_MP4_AV(Dataset):
         return len(self.paths)
 
     def _audio_to_logmel(self, audio: torch.Tensor, src_sr: int) -> torch.Tensor:
-        """
-        Convert raw waveform into a fixed-length log-mel spectrogram.
-        """
-
+        # Collapse to mono — some files are stereo, some aren't
         if audio.ndim == 2:
             if audio.shape[0] <= 8:
                 audio = audio.mean(dim=0)
             else:
                 audio = audio.mean(dim=1)
         elif audio.ndim != 1:
-            raise ValueError(f"Unexpected audio shape {audio.shape}")
+            raise ValueError(f"Unexpected audio shape: {audio.shape}")
 
         if src_sr and src_sr != self.cfg.sample_rate:
-            audio = torchaudio.functional.resample(
-                audio, src_sr, self.cfg.sample_rate
-            )
+            audio = torchaudio.functional.resample(audio, src_sr, self.cfg.sample_rate)
 
+        # Pad short clips, trim long ones — everything ends up the same length
         target_len = int(self.cfg.sample_rate * self.cfg.audio_sec)
         if audio.numel() < target_len:
             audio = F.pad(audio, (0, target_len - audio.numel()))
@@ -163,12 +143,11 @@ class RAVDESS_MP4_AV(Dataset):
         return mel
 
     def _sample_frames(self, video: torch.Tensor) -> torch.Tensor:
-        """
-        Uniformly sample frames from the full video duration.
-        """
+        # Spread frame indices evenly across the clip rather than
+        # grabbing the first N — gives a better picture of the full performance
         T = video.shape[0]
         if T == 0:
-            raise ValueError("Video contains no frames")
+            raise ValueError("Video has no frames — check file")
 
         idx = torch.linspace(0, T - 1, steps=self.cfg.frames).long()
         frames = video[idx]
@@ -195,12 +174,11 @@ class RAVDESS_MP4_AV(Dataset):
 
 
 # ------------------------------------------------------------
-# Collate function
+# Collate
 # ------------------------------------------------------------
 def collate(batch):
-    """
-    Pad variable-length audio sequences and stack video tensors.
-    """
+    # Mel spectrograms vary in length — pad to the longest in the batch
+    # and track a mask so the model knows where real data ends
     mels = [b["mel"].transpose(0, 1) for b in batch]
     lengths = torch.tensor([m.shape[0] for m in mels])
 
@@ -225,12 +203,12 @@ def collate(batch):
 
 
 # ------------------------------------------------------------
-# Model components
+# Model
 # ------------------------------------------------------------
 class AudioCNN(nn.Module):
     """
-    Audio encoder that maps log-mel spectrograms
-    to a fixed-dimensional embedding.
+    Three conv layers over the mel spectrogram, then masked mean pooling.
+    The mask ensures padded timesteps don't dilute the average.
     """
 
     def __init__(self, n_mels=64, d=256):
@@ -258,8 +236,8 @@ class AudioCNN(nn.Module):
 
 class VideoCNN(nn.Module):
     """
-    Video encoder that processes sampled frames
-    and averages features across time.
+    Runs each sampled frame through a small CNN independently,
+    then averages the frame-level features into one embedding.
     """
 
     def __init__(self, d=256):
@@ -287,7 +265,9 @@ class VideoCNN(nn.Module):
 
 class GatedFusion(nn.Module):
     """
-    Learns a soft weighting between audio and video embeddings.
+    Rather than just concatenating audio and video, this learns a soft
+    weighting between them. For some clips the face is more expressive;
+    for others the voice carries more signal. The gate adapts per sample.
     """
 
     def __init__(self, d=256):
@@ -306,7 +286,8 @@ class GatedFusion(nn.Module):
 
 class AVNet(nn.Module):
     """
-    Full audio-visual emotion recognition model.
+    Puts the whole pipeline together:
+    audio encoder -> video encoder -> gated fusion -> classifier
     """
 
     def __init__(self, n_mels=64, d=256, num_classes=6):
@@ -331,7 +312,7 @@ class AVNet(nn.Module):
 
 
 # ------------------------------------------------------------
-# Training and evaluation
+# Training loop
 # ------------------------------------------------------------
 def run_epoch(model, loader, opt, device, train=True):
     model.train(train)
@@ -362,10 +343,6 @@ def run_epoch(model, loader, opt, device, train=True):
 
 
 def actor_split_paths(paths: List[str], test_actors: set):
-    """
-    Split file paths so that actors do not overlap
-    between training and testing.
-    """
     train, test = [], []
     for p in paths:
         try:
@@ -392,7 +369,7 @@ if __name__ == "__main__":
 
     all_paths = glob.glob(os.path.join(cfg.root, cfg.subset, "Actor_*", "*.mp4"))
     if not all_paths:
-        raise FileNotFoundError("No MP4 files found. Check dataset path.")
+        raise FileNotFoundError("No MP4 files found — double-check the dataset path.")
 
     test_actors = {21, 22, 23, 24}
     train_paths, test_paths = actor_split_paths(all_paths, test_actors)
@@ -415,4 +392,3 @@ if __name__ == "__main__":
             f"train loss {tr_loss:.4f} acc {tr_acc:.3f} | "
             f"test loss {te_loss:.4f} acc {te_acc:.3f}"
         )
-
