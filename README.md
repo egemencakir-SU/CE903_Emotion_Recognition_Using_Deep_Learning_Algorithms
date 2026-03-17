@@ -21,9 +21,9 @@ After training the model, you can also test it on custom / manually uploaded vid
 
 ### Test a single video
 ```bash
-python scripts/predict_video_tf.py --video "data/manuel_test/happy/xxx.mp4" --stride 5
+python scripts/predict_video_tf.py --video "data/manual_test/happy/xxx.mp4" --stride 5
 ```
 ### Test all videos inside a folder (batch mode)
 ```bash
-python scripts/predict_video_tf.py --batch true --folder "data/manuel_test/happy" --stride 5
+python scripts/predict_video_tf.py --batch true --folder "data/manual_test/happy" --stride 5
 
