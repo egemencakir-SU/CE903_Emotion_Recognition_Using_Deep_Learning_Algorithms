@@ -230,5 +230,5 @@ def main():
     save_results(results, counts)
 
 
-if __name__ == "__main__":  # FIXED
+if __name__ == "__main__":
     main()
