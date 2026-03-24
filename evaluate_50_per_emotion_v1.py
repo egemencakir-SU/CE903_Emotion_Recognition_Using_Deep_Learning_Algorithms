@@ -33,7 +33,7 @@ os.makedirs(RESULTS_DIR, exist_ok=True)
 #   actor in {21,22,23,24}
  
 def collect_official_test_paths(root):
-    all_paths = glob.glob(os.path.join(root, "**", "*.mp4"), recursive=True)  # FIXED
+    all_paths = glob.glob(os.path.join(root, "**", "*.mp4"), recursive=True)
     if not all_paths:
         raise FileNotFoundError(f"No mp4 files found under {root}")
 
